@@ -1,0 +1,19 @@
+# Rust build artifacts
+/target/
+*.rs.bk
+
+# Upstream reference checkout (cloned locally, not vendored)
+/upstream/
+
+# Python reference / rust-anything scratch
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Local telemetry recordings (never commit user .ibt files)
+*.ibt
+
+# OS / editor
+.DS_Store
+Thumbs.db

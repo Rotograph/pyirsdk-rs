@@ -8,11 +8,11 @@ Requires Rust `1.88+` (Edition 2024). See [`CHANGELOG.md`](CHANGELOG.md), [`CONT
 
 ## Installation
 
-Add `pyirsdk` from GitHub pinned to a release tag in `Cargo.toml`:
+Add `pyirsdk` to `Cargo.toml`:
 
 ```toml
 [dependencies]
-pyirsdk = { git = "https://github.com/Rotograph/pyirsdk-rs", tag = "v0.1.0" }
+pyirsdk = "0.1.0"
 ```
 
 ## Architecture & Safety
@@ -145,7 +145,7 @@ fn main() -> Result<()> {
 
 ### Verified results
 
-- **Rust suite**: 10 unit tests + 15 integration tests (`tests/synthetic_ibt.rs`) + 1 doc-test pass in both debug and `--release` builds (0 failures); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (verified on both Windows and Linux), `cargo test --doc`, `cargo package --list`, `cargo publish --dry-run`, and `cargo deny check advisories licenses bans sources` pass cleanly with zero warnings.
+- **Rust suite**: 10 unit tests (2 are Windows-only, so 8 run on Linux) + 15 integration tests (`tests/synthetic_ibt.rs`) + 1 doc-test pass in both debug and `--release` builds (0 failures); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (verified on both Windows and Linux), `cargo test --doc`, `cargo package --list`, `cargo publish --dry-run`, and `cargo deny check advisories licenses bans sources` pass cleanly with zero warnings.
 - **Cross-platform CI**: GitHub Actions (`.github/workflows/ci.yml`) runs formatting, clippy, debug/release tests, doc-tests, and `cargo package --list` on both `ubuntu-latest` and `windows-latest`, and `cargo-deny` (`advisories`, `licenses`, `bans`, `sources`) on `ubuntu-latest`.
 - **`rust-anything diff`**: 3,221 / 3,221 recorded cases match (exact comparison across all 9 exports, 98% line coverage: 384 / 391 lines of `harness/pyirsdk_oracle.py`).
 - **`rust-anything fuzz`**: 2,494 / 2,494 fresh cases match (seed `795976572`).

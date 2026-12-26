@@ -42,8 +42,11 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
 /// Checks `http://127.0.0.1:32034/get_sim_status?object=simStatus` for an HTTP 2xx response
 /// containing `running:1`, matching `IRSDK._check_sim_status` with a bounded total deadline.
 pub(crate) fn check_sim_status() -> bool {
+    check_sim_status_addr(SocketAddr::from(SIM_STATUS_ADDR))
+}
+
+fn check_sim_status_addr(addr: SocketAddr) -> bool {
     let deadline = Instant::now() + SIM_STATUS_TIMEOUT;
-    let addr = SocketAddr::from(SIM_STATUS_ADDR);
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, SIM_STATUS_TIMEOUT) else {
         return false;
     };
@@ -53,8 +56,10 @@ pub(crate) fn check_sim_status() -> bool {
     };
     let _ = stream.set_write_timeout(Some(remaining));
 
-    let req = b"GET /get_sim_status?object=simStatus HTTP/1.1\r\nHost: 127.0.0.1:32034\r\nConnection: close\r\n\r\n";
-    if stream.write_all(req).is_err() {
+    let req = format!(
+        "GET /get_sim_status?object=simStatus HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    );
+    if stream.write_all(req.as_bytes()).is_err() {
         return false;
     }
 
@@ -400,8 +405,7 @@ impl BroadcastChannel {
 
     pub(crate) fn send(&mut self, payload: BroadcastPayload) -> Result<bool> {
         let msg_id = self.msg_id()?;
-        let wparam = payload.wparam as usize;
-        let lparam = payload.lparam as i32 as isize;
+        let (wparam, lparam) = broadcast_win32_params(payload);
         // SAFETY: `HWND_BROADCAST` and a registered window message ID are valid inputs to
         // `SendNotifyMessageW`; `wparam` and `lparam` are plain integer payloads (not pointers).
         let ok = unsafe { SendNotifyMessageW(HWND_BROADCAST, msg_id, wparam, lparam) };
@@ -414,5 +418,62 @@ impl BroadcastChannel {
             });
         }
         Ok(true)
+    }
+}
+
+const fn broadcast_win32_params(payload: BroadcastPayload) -> (usize, isize) {
+    (payload.wparam as usize, payload.lparam as i32 as isize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn serve_once(response: &'static [u8]) -> (SocketAddr, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = stream.read(&mut req_buf);
+                let _ = stream.write_all(response);
+                let _ = stream.flush();
+            }
+        });
+        (addr, handle)
+    }
+
+    #[test]
+    fn check_sim_status_requires_http_2xx_and_running_one() {
+        let (addr, h) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nrunning:1");
+        assert!(check_sim_status_addr(addr));
+        h.join().unwrap();
+
+        let (addr, h) =
+            serve_once(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 9\r\n\r\nrunning:1");
+        assert!(!check_sim_status_addr(addr));
+        h.join().unwrap();
+
+        let (addr, h) = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nrunning:0");
+        assert!(!check_sim_status_addr(addr));
+        h.join().unwrap();
+
+        let (addr, h) = serve_once(b"not-http-at-all running:1");
+        assert!(!check_sim_status_addr(addr));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn broadcast_win32_params_sign_extends_lparam() {
+        let payload = BroadcastPayload {
+            wparam: 0x0001_0002,
+            lparam: 0x8000_0001,
+        };
+        let (wparam, lparam) = broadcast_win32_params(payload);
+        assert_eq!(wparam, 0x0001_0002usize);
+        assert_eq!(lparam, i32::MIN as isize + 1);
+        assert!(lparam < 0);
     }
 }

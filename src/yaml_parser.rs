@@ -297,7 +297,7 @@ fn parse_yaml_str(src: &str) -> Result<YamlValue> {
                 if let Some(key) = pending_key.take() {
                     entries.insert(key, val);
                 } else {
-                    *pending_key = Some(yaml_value_to_key_string(&val));
+                    *pending_key = Some(yaml_value_to_key_string(&val)?);
                 }
             }
             None => *root = Some(val),
@@ -380,20 +380,20 @@ fn parse_yaml_str(src: &str) -> Result<YamlValue> {
     Ok(root.unwrap_or(YamlValue::Null))
 }
 
-fn yaml_value_to_key_string(val: &YamlValue) -> String {
+fn yaml_value_to_key_string(val: &YamlValue) -> Result<String> {
     match val {
-        YamlValue::Null => "None".to_string(),
-        YamlValue::Bool(b) => {
-            if *b {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
-        YamlValue::Int(i) => i.to_string(),
-        YamlValue::Float(f) => f.to_string(),
-        YamlValue::String(s) => s.clone(),
-        YamlValue::Seq(_) | YamlValue::Map(_) => format!("{val:?}"),
+        YamlValue::Null => Ok("None".to_string()),
+        YamlValue::Bool(b) => Ok(if *b {
+            "True".to_string()
+        } else {
+            "False".to_string()
+        }),
+        YamlValue::Int(i) => Ok(i.to_string()),
+        YamlValue::Float(f) => Ok(f.to_string()),
+        YamlValue::String(s) => Ok(s.clone()),
+        YamlValue::Seq(_) | YamlValue::Map(_) => Err(Error::YamlParse(
+            "unhashable YAML mapping key (sequence or mapping)".to_string(),
+        )),
     }
 }
 

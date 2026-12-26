@@ -363,6 +363,39 @@ def generate_cases(out_path: Path) -> int:
     cases.append({"fn": "parse_to_hex", "args": [snap_3buf.hex()]})
     cases.append({"fn": "parse_to_hex", "args": [snap_cp1252_clean.hex()]})
 
+    sci_vars = [
+        (5, 1, False, "Dbl1e5", "", ""),
+        (5, 1, False, "DblNeg125e5", "", ""),
+        (5, 1, False, "Dbl1e4", "", ""),
+        (5, 1, False, "Dbl1e16", "", ""),
+        (5, 1, False, "DblNeg1e16", "", ""),
+        (5, 1, False, "DblNear16", "", ""),
+        (5, 1, False, "DblMinSub", "", ""),
+        (5, 1, False, "DblPosZero", "", ""),
+        (5, 1, False, "DblNegZero", "", ""),
+        (4, 1, False, "Flt1e5", "", ""),
+    ]
+    sci_row = [
+        1e-5,
+        -1.25e-5,
+        1e-4,
+        1e16,
+        -1e16,
+        9999999999999998.0,
+        5e-324,
+        0.0,
+        -0.0,
+        1e-5,
+    ]
+    snap_sci = build_multi_buf_snapshot(
+        sci_vars,
+        [(1, 0, sci_row)],
+        b"---\nWeekendInfo:\n TrackName: sci\n\n...\n",
+        status=1,
+        session_info_update=1,
+    )
+    cases.append({"fn": "parse_to_hex", "args": [snap_sci.hex()]})
+
     # 6. Corrupt / truncated inputs (zero panics, graceful error parity)
     trunc_hdr = ibt_full[:32]
     trunc_dsh = ibt_full[:120]

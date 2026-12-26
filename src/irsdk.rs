@@ -30,6 +30,13 @@ enum MemorySource {
     },
 }
 
+#[derive(Debug)]
+struct FrozenBuffer {
+    data: Vec<u8>,
+    var_headers: Vec<VarHeader>,
+    var_index: HashMap<String, usize>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct SessionInfoCacheEntry {
     data: Option<YamlValue>,
@@ -52,7 +59,7 @@ pub struct IrSdk {
     var_headers: Vec<VarHeader>,
     var_index: HashMap<String, usize>,
     var_headers_layout: Option<(i32, i32)>,
-    frozen_buffer: Option<Vec<u8>>,
+    frozen_buffer: Option<FrozenBuffer>,
     session_info_cache: HashMap<String, SessionInfoCacheEntry>,
     is_session_info_utf8_cached: Option<bool>,
     workaround_connected_state: u8,
@@ -253,13 +260,25 @@ impl IrSdk {
             });
         };
 
-        let snapshot = match self.source.as_ref().ok_or(Error::NotInitialized)? {
+        enum FreezeOutcome {
+            Snapshot(Vec<u8>),
+            #[cfg(windows)]
+            Live {
+                data: Vec<u8>,
+                fresh_header: Header,
+                updated_headers: Option<Vec<VarHeader>>,
+            },
+        }
+
+        let outcome = match self.source.as_ref().ok_or(Error::NotInitialized)? {
             MemorySource::Snapshot(bytes) => {
                 let vb = header
                     .var_buf
                     .get(latest_idx)
                     .ok_or(Error::NotInitialized)?;
-                slice_var_buffer(bytes, vb.buf_offset, header.buf_len)?.to_vec()
+                FreezeOutcome::Snapshot(
+                    slice_var_buffer(bytes, vb.buf_offset, header.buf_len)?.to_vec(),
+                )
             }
             #[cfg(windows)]
             MemorySource::Live { view, event } => {
@@ -272,12 +291,44 @@ impl IrSdk {
                             detail: "no var_buf available to freeze".to_string(),
                         })?;
                 let (_tick, buf) = view.read_var_buffer_torn_checked(latest, &fresh_header)?;
-                self.header = Some(fresh_header);
-                buf
+                let new_layout = (fresh_header.num_vars, fresh_header.var_header_offset);
+                let updated_headers = if fresh_header.is_initialized()
+                    && self.var_headers_layout != Some(new_layout)
+                {
+                    Some(view.read_var_headers(&fresh_header)?)
+                } else {
+                    None
+                };
+                FreezeOutcome::Live {
+                    data: buf,
+                    fresh_header,
+                    updated_headers,
+                }
             }
         };
 
-        self.frozen_buffer = Some(snapshot);
+        let data = match outcome {
+            FreezeOutcome::Snapshot(buf) => buf,
+            #[cfg(windows)]
+            FreezeOutcome::Live {
+                data,
+                fresh_header,
+                updated_headers,
+            } => {
+                if let Some(headers) = updated_headers {
+                    let layout = (fresh_header.num_vars, fresh_header.var_header_offset);
+                    self.install_var_headers(headers, Some(layout));
+                }
+                self.header = Some(fresh_header);
+                data
+            }
+        };
+
+        self.frozen_buffer = Some(FrozenBuffer {
+            data,
+            var_headers: self.var_headers.clone(),
+            var_index: self.var_index.clone(),
+        });
         Ok(())
     }
 
@@ -289,6 +340,16 @@ impl IrSdk {
     /// Reads a telemetry variable by name from the frozen buffer (if frozen) or the unfrozen
     /// 2nd-most-recent buffer (matching `pyirsdk`).
     pub fn get_var(&mut self, key: &str) -> Result<Option<VarValue>> {
+        if let Some(frozen) = self.frozen_buffer.as_ref() {
+            let Some(&idx) = frozen.var_index.get(key) else {
+                return Ok(None);
+            };
+            let Some(vh) = frozen.var_headers.get(idx) else {
+                return Ok(None);
+            };
+            return decode_var(&frozen.data, 0, vh).map(Some);
+        }
+
         self.refresh_live_header()?;
         let Some(&idx) = self.var_index.get(key) else {
             return Ok(None);
@@ -296,10 +357,6 @@ impl IrSdk {
         let Some(vh) = self.var_headers.get(idx).cloned() else {
             return Ok(None);
         };
-
-        if let Some(frozen) = self.frozen_buffer.as_deref() {
-            return decode_var(frozen, 0, &vh).map(Some);
-        }
 
         let header = self.header.as_ref().ok_or(Error::NotInitialized)?;
         let Some(buf_idx) = header.unfrozen_var_buf_index() else {
@@ -438,20 +495,30 @@ impl IrSdk {
         Ok(())
     }
 
+    #[cfg(windows)]
+    fn install_var_headers(&mut self, headers: Vec<VarHeader>, layout: Option<(i32, i32)>) {
+        let mut index = HashMap::with_capacity(headers.len());
+        for (i, vh) in headers.iter().enumerate() {
+            index.insert(vh.name.clone(), i);
+        }
+        self.var_headers = headers;
+        self.var_index = index;
+        self.var_headers_layout = layout;
+    }
+
     fn refresh_live_header(&mut self) -> Result<()> {
         #[cfg(windows)]
         if let Some(MemorySource::Live { view, .. }) = self.source.as_ref() {
             let fresh = view.read_header()?;
             let new_layout = (fresh.num_vars, fresh.var_header_offset);
-            if fresh.is_initialized() && self.var_headers_layout != Some(new_layout) {
-                let headers = view.read_var_headers(&fresh)?;
-                let mut index = HashMap::with_capacity(headers.len());
-                for (i, vh) in headers.iter().enumerate() {
-                    index.insert(vh.name.clone(), i);
-                }
-                self.var_headers = headers;
-                self.var_index = index;
-                self.var_headers_layout = Some(new_layout);
+            let updated_headers =
+                if fresh.is_initialized() && self.var_headers_layout != Some(new_layout) {
+                    Some(view.read_var_headers(&fresh)?)
+                } else {
+                    None
+                };
+            if let Some(headers) = updated_headers {
+                self.install_var_headers(headers, Some(new_layout));
             }
             self.header = Some(fresh);
         }
@@ -623,6 +690,29 @@ fn format_py_float(v: f64) -> String {
             "inf".to_string()
         };
     }
+    if v == 0.0 {
+        return if v.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        };
+    }
+    let abs = v.abs();
+    if !(1e-4..1e16).contains(&abs) {
+        let sci = format!("{v:e}");
+        if let Some((mantissa, exp_str)) = sci.split_once('e') {
+            let (sign, digits) = match exp_str.strip_prefix('-') {
+                Some(rest) => ('-', rest),
+                None => ('+', exp_str),
+            };
+            return if digits.len() < 2 {
+                format!("{mantissa}e{sign}0{digits}")
+            } else {
+                format!("{mantissa}e{sign}{digits}")
+            };
+        }
+        return sci;
+    }
     let s = format!("{v}");
     if !s.contains('.') && !s.contains('e') && !s.contains('E') {
         format!("{s}.0")
@@ -650,5 +740,155 @@ fn format_var_value_for_dump(val: &VarValue) -> String {
         VarValue::BitFieldArray(v) => format_py_list(v.iter().map(ToString::to_string)),
         VarValue::FloatArray(v) => format_py_list(v.iter().map(|&f| format_py_float(f64::from(f)))),
         VarValue::DoubleArray(v) => format_py_list(v.iter().map(|&d| format_py_float(d))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::{HEADER_SIZE, VAR_HEADER_SIZE};
+    use crate::value::VarType;
+
+    fn build_min_snapshot(
+        status: i32,
+        session_info_update: i32,
+        session_info: &[u8],
+        vars: &[(&str, VarType, i32)],
+        sample_bytes: &[u8],
+    ) -> Vec<u8> {
+        let var_header_offset = HEADER_SIZE;
+        let var_headers_len = vars.len() * VAR_HEADER_SIZE;
+        let session_info_offset = var_header_offset + var_headers_len;
+        let buf_offset = session_info_offset + session_info.len();
+        let buf_len = sample_bytes.len();
+
+        let mut data = vec![0u8; buf_offset + buf_len];
+        let write_i32 = |buf: &mut [u8], off: usize, val: i32| {
+            buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
+        };
+        write_i32(&mut data, 0, 2); // version
+        write_i32(&mut data, 4, status);
+        write_i32(&mut data, 8, 60); // tick_rate
+        write_i32(&mut data, 12, session_info_update);
+        write_i32(&mut data, 16, session_info.len() as i32);
+        write_i32(&mut data, 20, session_info_offset as i32);
+        write_i32(&mut data, 24, vars.len() as i32);
+        write_i32(&mut data, 28, var_header_offset as i32);
+        write_i32(&mut data, 32, 1); // num_buf
+        write_i32(&mut data, 36, buf_len as i32);
+        write_i32(&mut data, 40, 10); // cur_buf_tick_count
+        // var_buf[0]
+        write_i32(&mut data, 48, 10);
+        write_i32(&mut data, 52, buf_offset as i32);
+        write_i32(&mut data, 56, 10);
+
+        for (i, &(name, vtype, off)) in vars.iter().enumerate() {
+            let base = var_header_offset + i * VAR_HEADER_SIZE;
+            write_i32(&mut data, base, vtype.as_raw());
+            write_i32(&mut data, base + 4, off);
+            write_i32(&mut data, base + 8, 1);
+            data[base + 16..base + 16 + name.len()].copy_from_slice(name.as_bytes());
+        }
+        data[session_info_offset..session_info_offset + session_info.len()]
+            .copy_from_slice(session_info);
+        data[buf_offset..buf_offset + buf_len].copy_from_slice(sample_bytes);
+        data
+    }
+
+    #[test]
+    fn disappearing_cached_section_returns_none_after_update() {
+        let snap_v1 = build_min_snapshot(
+            1,
+            1,
+            b"---\nWeekendInfo:\n TrackName: spa\n\nDriverInfo:\n DriverCarIdx: 0\n\n",
+            &[("SessionNum", VarType::Int, 0)],
+            &1i32.to_le_bytes(),
+        );
+        let snap_v2 = build_min_snapshot(
+            1,
+            2,
+            b"---\nDriverInfo:\n DriverCarIdx: 0\n\n",
+            &[("SessionNum", VarType::Int, 0)],
+            &1i32.to_le_bytes(),
+        );
+
+        let mut sdk = IrSdk::new();
+        assert!(sdk.startup_from_bytes(snap_v1).unwrap());
+        assert!(sdk.get_session_info("WeekendInfo").unwrap().is_some());
+        assert_eq!(sdk.get_session_info_update_by_key("WeekendInfo"), Some(1));
+
+        // Simulate a live header + shared-memory update where WeekendInfo disappears.
+        sdk.header = Some(Header::parse(&snap_v2).unwrap());
+        sdk.source = Some(MemorySource::Snapshot(snap_v2));
+
+        assert_eq!(sdk.get_session_info("WeekendInfo").unwrap(), None);
+        assert!(sdk.get_session_info("DriverInfo").unwrap().is_some());
+    }
+
+    #[test]
+    fn frozen_buffer_keeps_frozen_var_headers_after_layout_change() {
+        let mut sample = Vec::new();
+        sample.extend_from_slice(&42.5f32.to_le_bytes()); // offset 0
+        sample.extend_from_slice(&99.0f32.to_le_bytes()); // offset 4
+        let snap = build_min_snapshot(
+            1,
+            1,
+            b"---\nWeekendInfo:\n TrackName: test\n\n",
+            &[("Speed", VarType::Float, 0)],
+            &sample,
+        );
+
+        let mut sdk = IrSdk::new();
+        assert!(sdk.startup_from_bytes(snap).unwrap());
+        sdk.freeze_var_buffer_latest().unwrap();
+
+        // Simulate a live layout change moving Speed from offset 0 to offset 4 while frozen.
+        sdk.var_headers[0].offset = 4;
+
+        // While frozen, Speed must still decode from offset 0 (42.5), not offset 4 (99.0).
+        assert_eq!(sdk.get_var("Speed").unwrap(), Some(VarValue::Float(42.5)));
+
+        // After unfreezing, Speed uses the updated live layout (offset 4 -> 99.0).
+        sdk.unfreeze_var_buffer_latest();
+        assert_eq!(sdk.get_var("Speed").unwrap(), Some(VarValue::Float(99.0)));
+    }
+
+    #[test]
+    fn is_connected_does_not_treat_var_read_error_as_missing_session_num() {
+        let mut snap = build_min_snapshot(
+            0, // disconnected status
+            1,
+            b"---\nWeekendInfo:\n TrackName: test\n\n",
+            &[("SessionNum", VarType::Int, 0)],
+            &1i32.to_le_bytes(),
+        );
+        // Truncate the sample payload so reading SessionNum returns Err instead of Ok(None).
+        snap.truncate(snap.len() - 2);
+
+        let mut sdk = IrSdk::new();
+        assert!(sdk.startup_from_bytes(snap).unwrap());
+        // With is_snapshot == true, state advances 0 -> 1 -> 2, and SessionNum Err must NOT reach 3.
+        assert!(!sdk.is_connected());
+        assert_eq!(sdk.workaround_connected_state, 2);
+    }
+
+    #[test]
+    fn format_py_float_matches_python_repr_thresholds() {
+        assert_eq!(format_py_float(0.0), "0.0");
+        assert_eq!(format_py_float(-0.0), "-0.0");
+        assert_eq!(format_py_float(f64::NAN), "nan");
+        assert_eq!(format_py_float(f64::INFINITY), "inf");
+        assert_eq!(format_py_float(f64::NEG_INFINITY), "-inf");
+        assert_eq!(format_py_float(1e-4), "0.0001");
+        assert_eq!(format_py_float(1e-5), "1e-05");
+        assert_eq!(format_py_float(-1.25e-5), "-1.25e-05");
+        assert_eq!(format_py_float(5e-324), "5e-324");
+        assert_eq!(format_py_float(1e16), "1e+16");
+        assert_eq!(format_py_float(-1e16), "-1e+16");
+        assert_eq!(
+            format_py_float(9_999_999_999_999_998.0),
+            "9999999999999998.0"
+        );
+        assert_eq!(format_py_float(4.0), "4.0");
     }
 }

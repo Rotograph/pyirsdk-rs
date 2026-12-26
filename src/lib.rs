@@ -2,8 +2,19 @@
 //! and offline `.ibt` telemetry files (cross-platform).
 //!
 //! All portable parsing, binary layout decoding, YAML session-info parsing, constants/bitflags,
-//! and `.ibt` file reading are enforced `#![forbid(unsafe_code)]`. On Windows, the live-sim
+//! and `.ibt` file reading are enforced `#[forbid(unsafe_code)]`. On Windows, the live-sim
 //! shared-memory, event, and window-message FFI layer is strictly isolated inside `win32`.
+//!
+//! ```no_run
+//! use pyirsdk::{Ibt, Result};
+//!
+//! fn main() -> Result<()> {
+//!     let ibt = Ibt::open("telemetry.ibt")?;
+//!     let _speed = ibt.get_latest("Speed")?;
+//!     let _weekend = ibt.session_info("WeekendInfo")?;
+//!     Ok(())
+//! }
+//! ```
 
 #[forbid(unsafe_code)]
 pub mod broadcast;

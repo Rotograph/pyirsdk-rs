@@ -1016,6 +1016,13 @@ fn parse_to_matches_python_repr_formatting() {
         .add_var(VarSpec::new(VarType::Bool, 2, "BoolArr", "bools", ""))
         .add_var(VarSpec::new(VarType::Float, 1, "FloatPointOne", "f1", ""))
         .add_var(VarSpec::new(VarType::Float, 1, "FloatFour", "f4", ""))
+        .add_var(VarSpec::new(VarType::Double, 1, "Dbl1e5", "d1", ""))
+        .add_var(VarSpec::new(VarType::Double, 1, "DblNeg125e5", "d2", ""))
+        .add_var(VarSpec::new(VarType::Double, 1, "Dbl1e4", "d3", ""))
+        .add_var(VarSpec::new(VarType::Double, 1, "Dbl1e16", "d4", ""))
+        .add_var(VarSpec::new(VarType::Double, 1, "DblNeg1e16", "d5", ""))
+        .add_var(VarSpec::new(VarType::Double, 1, "DblMinSub", "d6", ""))
+        .add_var(VarSpec::new(VarType::Float, 1, "Flt1e5", "f5", ""))
         .session_info(b"---\nWeekendInfo:\n TrackName: repr\n\n".to_vec());
 
     let mut row = Vec::new();
@@ -1023,6 +1030,13 @@ fn parse_to_matches_python_repr_formatting() {
     row.extend_from_slice(&[1, 0]);
     row.extend_from_slice(&0.1f32.to_le_bytes());
     row.extend_from_slice(&4.0f32.to_le_bytes());
+    row.extend_from_slice(&1e-5_f64.to_le_bytes());
+    row.extend_from_slice(&(-1.25e-5_f64).to_le_bytes());
+    row.extend_from_slice(&1e-4_f64.to_le_bytes());
+    row.extend_from_slice(&1e16_f64.to_le_bytes());
+    row.extend_from_slice(&(-1e16_f64).to_le_bytes());
+    row.extend_from_slice(&5e-324_f64.to_le_bytes());
+    row.extend_from_slice(&1e-5_f32.to_le_bytes());
 
     let snap = builder.build_snapshot(&[(1, 0, row)]);
     let mut sdk = IrSdk::new();
@@ -1042,6 +1056,44 @@ fn parse_to_matches_python_repr_formatting() {
         "missing 0.10000000149011612 in:\n{dumped}"
     );
     assert!(dumped.contains("4.0"), "missing 4.0 in:\n{dumped}");
+    assert!(dumped.contains("1e-05"), "missing 1e-05 in:\n{dumped}");
+    assert!(
+        dumped.contains("-1.25e-05"),
+        "missing -1.25e-05 in:\n{dumped}"
+    );
+    assert!(dumped.contains("0.0001"), "missing 0.0001 in:\n{dumped}");
+    assert!(dumped.contains("1e+16"), "missing 1e+16 in:\n{dumped}");
+    assert!(dumped.contains("-1e+16"), "missing -1e+16 in:\n{dumped}");
+    assert!(dumped.contains("5e-324"), "missing 5e-324 in:\n{dumped}");
+    assert!(
+        dumped.contains("9.999999747378752e-06"),
+        "missing 9.999999747378752e-06 in:\n{dumped}"
+    );
+}
+
+#[test]
+fn yaml_nested_mapping_keys_and_node_limit_return_err() {
+    let deep_key = format!("---\nDeep:\n {}a{}: 1\n\n", "{".repeat(26), "}".repeat(26));
+    assert!(matches!(
+        parse_yaml_section(deep_key.as_bytes(), "Deep"),
+        Err(Error::YamlParse(_))
+    ));
+
+    let explicit_keys = format!("---\nDeep:\n {}a: 1\n\n", "? ".repeat(61));
+    assert!(matches!(
+        parse_yaml_section(explicit_keys.as_bytes(), "Deep"),
+        Err(Error::YamlParse(_))
+    ));
+
+    let mut huge_seq = String::from("---\nBig:\n");
+    for _ in 0..100_001 {
+        huge_seq.push_str("- 1\n");
+    }
+    huge_seq.push('\n');
+    assert!(matches!(
+        parse_yaml_section(huge_seq.as_bytes(), "Big"),
+        Err(Error::YamlParse(_))
+    ));
 }
 
 #[test]

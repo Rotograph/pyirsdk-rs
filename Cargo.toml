@@ -6,6 +6,18 @@ rust-version = "1.88"
 license = "MIT"
 description = "Pure Rust port of kutu/pyirsdk for iRacing live telemetry and offline .ibt files"
 repository = "https://github.com/Rotograph/pyirsdk-rs"
+readme = "README.md"
+include = [
+    "/src/**",
+    "/tests/**",
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/CONTRIBUTING.md",
+    "/SECURITY.md",
+    "/clippy.toml",
+]
 keywords = ["iracing", "telemetry", "ibt", "irsdk", "simracing"]
 categories = ["parsing", "games"]
 
@@ -22,5 +34,6 @@ windows-sys = { version = "0.101.0", features = [
 
 [lints.clippy]
 unwrap_used = "deny"
+expect_used = "deny"
 panic = "deny"
 todo = "deny"

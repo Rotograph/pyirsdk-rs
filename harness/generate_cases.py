@@ -374,6 +374,7 @@ def generate_cases(out_path: Path) -> int:
         (5, 1, False, "DblPosZero", "", ""),
         (5, 1, False, "DblNegZero", "", ""),
         (4, 1, False, "Flt1e5", "", ""),
+        (4, 1, False, "FltTie", "", ""),
     ]
     sci_row = [
         1e-5,
@@ -386,6 +387,7 @@ def generate_cases(out_path: Path) -> int:
         0.0,
         -0.0,
         1e-5,
+        590.6114,
     ]
     snap_sci = build_multi_buf_snapshot(
         sci_vars,

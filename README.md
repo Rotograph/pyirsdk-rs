@@ -4,7 +4,16 @@
 
 Pure Rust port of [kutu/pyirsdk](https://github.com/kutu/pyirsdk) (MIT, pinned reference commit `ff61356973467f4bc0b911813c689cdfaef43293`) for reading iRacing live telemetry (Windows shared memory) and offline `.ibt` telemetry files (cross-platform), verified differentially against Python with [erkamyaman/rust-anything](https://github.com/erkamyaman/rust-anything) (`v6.4.0`).
 
-Requires Rust `1.88+` (Edition 2024).
+Requires Rust `1.88+` (Edition 2024). See [`CHANGELOG.md`](CHANGELOG.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), and [`SECURITY.md`](SECURITY.md) for release notes, contributor checks, and security reporting.
+
+## Installation
+
+Add `pyirsdk` from GitHub pinned to a release tag in `Cargo.toml`:
+
+```toml
+[dependencies]
+pyirsdk = { git = "https://github.com/Rotograph/pyirsdk-rs", tag = "v0.1.0" }
+```
 
 ## Architecture & Safety
 
@@ -136,11 +145,11 @@ fn main() -> Result<()> {
 
 ### Verified results
 
-- **Rust suite**: 10 unit tests + 15 integration tests (`tests/synthetic_ibt.rs`) + 1 doc-test pass in both debug and `--release` builds (0 failures); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test --doc`, `cargo package --list`, `cargo publish --dry-run`, and `cargo deny check advisories licenses bans sources` pass cleanly with zero warnings.
-- **Cross-platform CI**: GitHub Actions (`.github/workflows/ci.yml`) runs formatting, clippy, debug/release tests, doc-tests, packaging checks, and `cargo-deny` on both `ubuntu-latest` and `windows-latest`.
+- **Rust suite**: 10 unit tests + 15 integration tests (`tests/synthetic_ibt.rs`) + 1 doc-test pass in both debug and `--release` builds (0 failures); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` (verified on both Windows and Linux), `cargo test --doc`, `cargo package --list`, `cargo publish --dry-run`, and `cargo deny check advisories licenses bans sources` pass cleanly with zero warnings.
+- **Cross-platform CI**: GitHub Actions (`.github/workflows/ci.yml`) runs formatting, clippy, debug/release tests, doc-tests, and `cargo package --list` on both `ubuntu-latest` and `windows-latest`, and `cargo-deny` (`advisories`, `licenses`, `bans`, `sources`) on `ubuntu-latest`.
 - **`rust-anything diff`**: 3,221 / 3,221 recorded cases match (exact comparison across all 9 exports, 98% line coverage: 384 / 391 lines of `harness/pyirsdk_oracle.py`).
-- **`rust-anything fuzz`**: 2,464 / 2,464 fresh cases match (seed `576218553`).
-- **`rust-anything gate`**: passed across all checks (`fmt`, `clippy`, `cargo test`, `unsafe`, `lockfile`, `advisories`, `ported`, `size` at 9.5x with a local size-budget waiver for wrapping the 855-line upstream SDK in a 431-line oracle, `literals`, `runtime`, `spawns`, `tests`, `error cases`, `panics`, `build`, `recording`, `coverage`, `api`, `behavior`, `canary` 64 / 64 across 8 exports, and `held-out` 1,059 / 1,059 fresh/boundary/perturbed inputs on seed `117440558` plus 3,221 / 3,221 full replay consistency).
+- **`rust-anything fuzz`**: 2,494 / 2,494 fresh cases match (seed `795976572`).
+- **`rust-anything gate`**: passed across all checks (`fmt`, `clippy`, `cargo test`, `unsafe`, `lockfile`, `advisories`, `ported`, `size` at 9.6x with a local size-budget waiver for wrapping the 855-line upstream SDK in a 431-line oracle, `literals`, `runtime`, `spawns`, `tests`, `error cases`, `panics`, `build`, `recording`, `coverage`, `api`, `behavior`, `canary` 64 / 64 across 8 exports, and `held-out` 1,076 / 1,076 fresh/boundary/perturbed inputs on seed `100018770` plus 3,221 / 3,221 full replay consistency).
 - **`rust-anything coverage`**: 3,221 recorded cases across 9 exports (`pad_car_num_py`: 282, `pack_broadcast`: 450, `is_session_info_utf8_hex`: 294, `parse_header_hex`: 297, `parse_disk_sub_header_hex`: 279, `read_ibt_hex`: 446, `read_irsdk_snapshot_hex`: 439, `parse_yaml_section_hex`: 435, `parse_to_hex`: 299).
 - **`rust-anything confidence`**: 3,221 / 3,221 exact match, 0 accepted diffs, 0 failed; `review` status only due to 849 unchecked Python exception message texts (exception classes matched).
 
@@ -153,8 +162,8 @@ fn main() -> Result<()> {
 - **Literal YAML section lookup**: uses literal byte subslice matching for `\n{key}:\n` ... `\n\n` instead of unescaped `re.compile` (avoiding `re.PatternError` or regex injection when a key contains regex metacharacters).
 - **Enum / flag naming**: fixes `TrkLoc::ApproachingPits` spelling (upstream: `aproaching_pits`) and provides both `Flags::SERVICIBLE` and `Flags::SERVICEABLE`.
 - **RAII handle cleanup**: closes Win32 event handles via `CloseHandle` on `Drop` (upstream Python did not close the handle returned by `OpenEventW`).
-- **Bounded iterative YAML parsing**: parses YAML iteratively via `yaml-rust2`'s event parser with PyYAML 1.1 scalar resolution (`yes`/`no`/`on`/`off`, octal/hex integers, `.inf`/`.nan`, timestamps kept as strings, last-key-wins on duplicate keys) plus safety bounds: nesting depth limit of 64, node limit of 100,000, YAML alias rejection (preventing alias bombs), unhashable map/sequence mapping key rejection (matching PyYAML and preventing exponential key formatting), and integers outside signed `i64` range kept as strings. Minor non-iRacing YAML edge cases differ from PyYAML 1.1 (merge keys `<<`, explicit tags such as `!!float 1`, underscore-suffixed `0_`, `.0` trimmed on float mapping keys, unknown tags, and trailing newline on EOF block scalars).
-- **`parse_to` decoding and formatting**: formats telemetry values to match Python `repr` output (`b'A'`, `True`/`False`, `[...]`, whole floats with `.0`, scientific notation below `1e-4` and at or above `1e16`, `nan`/`inf`/`-inf`/`-0.0`), while decoding undefined CP1252 or invalid UTF-8 session-info bytes lossily with `U+FFFD` instead of failing with `UnicodeDecodeError`.
+- **Bounded iterative YAML parsing**: parses YAML iteratively via `yaml-rust2`'s event parser with PyYAML 1.1 scalar resolution (`yes`/`no`/`on`/`off`, octal/hex integers, `.inf`/`.nan`, timestamps kept as strings, last-key-wins on duplicate keys) plus safety bounds: nesting depth limit of 64, node limit of 100,000, YAML alias rejection (preventing alias bombs), unhashable map/sequence mapping key rejection (matching PyYAML and preventing exponential key formatting), and integers outside signed `i64` range kept as strings. Minor non-iRacing YAML edge cases differ from PyYAML 1.1 (merge keys `<<`, explicit tags such as `!!float 1`, bare `!`, underscore-suffixed `0_`, `.0` trimmed on float mapping keys, unknown tags, and trailing newline on EOF block scalars).
+- **`parse_to` decoding, formatting, and line endings**: formats telemetry values to match Python `repr` output (`b'A'`, `True`/`False`, `[...]`, shortest round-half-to-even floats with `.0` on whole numbers, scientific notation below `1e-4` and at or above `1e16`, `nan`/`inf`/`-inf`/`-0.0`), decodes undefined CP1252 or invalid UTF-8 session-info bytes lossily with `U+FFFD` instead of failing with `UnicodeDecodeError`, and writes `\n` line endings (whereas upstream Python writes `\r\n` on Windows text mode).
 - **`parse_yaml_async` omitted**: session-info YAML parsing and caching are synchronous only.
 - **Rust helper methods added**: `Ibt::session_info_all`, `Ibt::session_info_raw`, and `IrSdk::parse_to_string` are provided for convenience without requiring temporary files.
 - **Thread-safety marker on Windows**: `IrSdk` is `!Send` and `!Sync` on Windows due to owned raw Win32 handles/views.

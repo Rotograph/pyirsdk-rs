@@ -1023,6 +1023,7 @@ fn parse_to_matches_python_repr_formatting() {
         .add_var(VarSpec::new(VarType::Double, 1, "DblNeg1e16", "d5", ""))
         .add_var(VarSpec::new(VarType::Double, 1, "DblMinSub", "d6", ""))
         .add_var(VarSpec::new(VarType::Float, 1, "Flt1e5", "f5", ""))
+        .add_var(VarSpec::new(VarType::Float, 1, "FltTie", "f6", ""))
         .session_info(b"---\nWeekendInfo:\n TrackName: repr\n\n".to_vec());
 
     let mut row = Vec::new();
@@ -1037,6 +1038,7 @@ fn parse_to_matches_python_repr_formatting() {
     row.extend_from_slice(&(-1e16_f64).to_le_bytes());
     row.extend_from_slice(&5e-324_f64.to_le_bytes());
     row.extend_from_slice(&1e-5_f32.to_le_bytes());
+    row.extend_from_slice(&590.6114_f32.to_le_bytes());
 
     let snap = builder.build_snapshot(&[(1, 0, row)]);
     let mut sdk = IrSdk::new();
@@ -1068,6 +1070,10 @@ fn parse_to_matches_python_repr_formatting() {
     assert!(
         dumped.contains("9.999999747378752e-06"),
         "missing 9.999999747378752e-06 in:\n{dumped}"
+    );
+    assert!(
+        dumped.contains("590.6113891601562"),
+        "missing 590.6113891601562 in:\n{dumped}"
     );
 }
 

@@ -260,68 +260,16 @@ impl IrSdk {
             });
         };
 
-        enum FreezeOutcome {
-            Snapshot(Vec<u8>),
-            #[cfg(windows)]
-            Live {
-                data: Vec<u8>,
-                fresh_header: Header,
-                updated_headers: Option<Vec<VarHeader>>,
-            },
-        }
-
-        let outcome = match self.source.as_ref().ok_or(Error::NotInitialized)? {
+        let data = match self.source.as_ref().ok_or(Error::NotInitialized)? {
             MemorySource::Snapshot(bytes) => {
                 let vb = header
                     .var_buf
                     .get(latest_idx)
                     .ok_or(Error::NotInitialized)?;
-                FreezeOutcome::Snapshot(
-                    slice_var_buffer(bytes, vb.buf_offset, header.buf_len)?.to_vec(),
-                )
+                slice_var_buffer(bytes, vb.buf_offset, header.buf_len)?.to_vec()
             }
             #[cfg(windows)]
-            MemorySource::Live { view, event } => {
-                let _ = event.wait(32);
-                let fresh_header = view.read_header()?;
-                let latest =
-                    fresh_header
-                        .latest_var_buf_index()
-                        .ok_or_else(|| Error::InvalidHeader {
-                            detail: "no var_buf available to freeze".to_string(),
-                        })?;
-                let (_tick, buf) = view.read_var_buffer_torn_checked(latest, &fresh_header)?;
-                let new_layout = (fresh_header.num_vars, fresh_header.var_header_offset);
-                let updated_headers = if fresh_header.is_initialized()
-                    && self.var_headers_layout != Some(new_layout)
-                {
-                    Some(view.read_var_headers(&fresh_header)?)
-                } else {
-                    None
-                };
-                FreezeOutcome::Live {
-                    data: buf,
-                    fresh_header,
-                    updated_headers,
-                }
-            }
-        };
-
-        let data = match outcome {
-            FreezeOutcome::Snapshot(buf) => buf,
-            #[cfg(windows)]
-            FreezeOutcome::Live {
-                data,
-                fresh_header,
-                updated_headers,
-            } => {
-                if let Some(headers) = updated_headers {
-                    let layout = (fresh_header.num_vars, fresh_header.var_header_offset);
-                    self.install_var_headers(headers, Some(layout));
-                }
-                self.header = Some(fresh_header);
-                data
-            }
+            MemorySource::Live { .. } => self.freeze_live_var_buffer()?,
         };
 
         self.frozen_buffer = Some(FrozenBuffer {
@@ -330,6 +278,33 @@ impl IrSdk {
             var_index: self.var_index.clone(),
         });
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn freeze_live_var_buffer(&mut self) -> Result<Vec<u8>> {
+        let Some(MemorySource::Live { view, event }) = self.source.as_ref() else {
+            return Err(Error::NotInitialized);
+        };
+        let _ = event.wait(32);
+        let fresh_header = view.read_header()?;
+        let latest = fresh_header
+            .latest_var_buf_index()
+            .ok_or_else(|| Error::InvalidHeader {
+                detail: "no var_buf available to freeze".to_string(),
+            })?;
+        let (_tick, buf) = view.read_var_buffer_torn_checked(latest, &fresh_header)?;
+        let new_layout = (fresh_header.num_vars, fresh_header.var_header_offset);
+        let updated_headers =
+            if fresh_header.is_initialized() && self.var_headers_layout != Some(new_layout) {
+                Some(view.read_var_headers(&fresh_header)?)
+            } else {
+                None
+            };
+        if let Some(headers) = updated_headers {
+            self.install_var_headers(headers, Some(new_layout));
+        }
+        self.header = Some(fresh_header);
+        Ok(buf)
     }
 
     /// Releases any previously frozen telemetry buffer.
@@ -697,27 +672,73 @@ fn format_py_float(v: f64) -> String {
             "0.0".to_string()
         };
     }
-    let abs = v.abs();
-    if !(1e-4..1e16).contains(&abs) {
-        let sci = format!("{v:e}");
-        if let Some((mantissa, exp_str)) = sci.split_once('e') {
-            let (sign, digits) = match exp_str.strip_prefix('-') {
-                Some(rest) => ('-', rest),
-                None => ('+', exp_str),
-            };
-            return if digits.len() < 2 {
-                format!("{mantissa}e{sign}0{digits}")
+
+    // Match CPython's shortest round-half-to-even representation: Rust's `{v:e}`
+    // breaks exact midpoint ties away from zero, whereas `{v:.*e}` rounds ties to even.
+    let sci = format!("{v:e}");
+    let even_sci = match sci.split_once('e') {
+        Some((mant, _)) => {
+            let sig_digits = mant.bytes().filter(u8::is_ascii_digit).count();
+            if sig_digits > 0 {
+                let cand = format!("{v:.*e}", sig_digits - 1);
+                if cand.parse::<f64>().ok() == Some(v) {
+                    cand
+                } else {
+                    sci
+                }
             } else {
-                format!("{mantissa}e{sign}{digits}")
-            };
+                sci
+            }
         }
-        return sci;
+        None => sci,
+    };
+
+    let Some((raw_mant, exp_str)) = even_sci.split_once('e') else {
+        return even_sci;
+    };
+    let (neg, unsigned_mant) = match raw_mant.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw_mant),
+    };
+    let Ok(exp) = exp_str.parse::<i32>() else {
+        return even_sci;
+    };
+
+    let mut digits: String = unsigned_mant.chars().filter(char::is_ascii_digit).collect();
+    while digits.len() > 1 && digits.ends_with('0') {
+        digits.pop();
     }
-    let s = format!("{v}");
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
-        format!("{s}.0")
+
+    let abs = v.abs();
+    let sign_prefix = if neg { "-" } else { "" };
+    if !(1e-4..1e16).contains(&abs) {
+        let formatted_mant = if digits.len() == 1 {
+            digits
+        } else {
+            let (first, rest) = digits.split_at(1);
+            format!("{first}.{rest}")
+        };
+        let (exp_sign, exp_abs) = if exp < 0 {
+            ('-', exp.unsigned_abs())
+        } else {
+            ('+', exp.unsigned_abs())
+        };
+        return format!("{sign_prefix}{formatted_mant}e{exp_sign}{exp_abs:02}");
+    }
+
+    let dot_pos = 1 + exp;
+    if dot_pos <= 0 {
+        let zeros = "0".repeat(usize::try_from(-dot_pos).unwrap_or(0));
+        format!("{sign_prefix}0.{zeros}{digits}")
     } else {
-        s
+        let dot_usize = usize::try_from(dot_pos).unwrap_or(0);
+        if dot_usize >= digits.len() {
+            let zeros = "0".repeat(dot_usize - digits.len());
+            format!("{sign_prefix}{digits}{zeros}.0")
+        } else {
+            let (int_part, frac_part) = digits.split_at(dot_usize);
+            format!("{sign_prefix}{int_part}.{frac_part}")
+        }
     }
 }
 
@@ -890,5 +911,9 @@ mod tests {
             "9999999999999998.0"
         );
         assert_eq!(format_py_float(4.0), "4.0");
+        assert_eq!(
+            format_py_float(f64::from(590.6114_f32)),
+            "590.6113891601562"
+        );
     }
 }

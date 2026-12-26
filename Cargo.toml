@@ -1,6 +1,6 @@
 [package]
 name = "pyirsdk"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -20,6 +20,10 @@ include = [
 ]
 keywords = ["iracing", "telemetry", "ibt", "irsdk", "simracing"]
 categories = ["parsing", "games"]
+
+[package.metadata.docs.rs]
+# The live `IrSdk` methods exist only on Windows; docs.rs shows Linux by default.
+default-target = "x86_64-pc-windows-msvc"
 
 [dependencies]
 yaml-rust2 = { version = "0.13.2", default-features = false }

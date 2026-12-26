@@ -2,6 +2,7 @@
 name = "pyirsdk"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 license = "MIT"
 description = "Pure Rust port of kutu/pyirsdk for iRacing live telemetry and offline .ibt files"
 repository = "https://github.com/Rotograph/pyirsdk-rs"

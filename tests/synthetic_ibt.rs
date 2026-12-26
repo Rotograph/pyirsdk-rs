@@ -8,6 +8,7 @@ use pyirsdk::{
     BroadcastMsg, BroadcastPayload, CameraState, DISK_SUB_HEADER_OFFSET, DISK_SUB_HEADER_SIZE,
     Error, FfbCommandMode, HEADER_BASE_SIZE, HEADER_SIZE, Header, Ibt, IrSdk, MAX_BUFS, RpyPosMode,
     StatusField, VAR_BUFFER_SIZE, VAR_HEADER_SIZE, VarType, VarValue, YamlValue, pad_car_num,
+    yaml_parser::parse_yaml_section,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -902,4 +903,161 @@ fn broadcast_pad_car_num_and_payload_packing() {
         (BroadcastMsg::ReplaySetPlayPosition as u32) | ((RpyPosMode::Begin as u32) << 16)
     );
     assert_eq!(p.lparam, 42);
+}
+
+#[test]
+fn yaml_deep_nesting_and_aliases_return_err_without_overflow() {
+    let deep_seq = format!("---\nDeep:\n {}x\n\n", "- ".repeat(2_000));
+    assert!(matches!(
+        parse_yaml_section(deep_seq.as_bytes(), "Deep"),
+        Err(Error::YamlParse(_))
+    ));
+
+    let deep_flow = format!(
+        "---\nDeep:\n {}x{}\n\n",
+        "[".repeat(2_000),
+        "]".repeat(2_000)
+    );
+    assert!(matches!(
+        parse_yaml_section(deep_flow.as_bytes(), "Deep"),
+        Err(Error::YamlParse(_))
+    ));
+
+    let alias_bomb = b"---\nBomb:\n a: &a [\"x\", \"x\"]\n b: &b [*a, *a]\n c: &c [*b, *b]\n\n";
+    assert!(matches!(
+        parse_yaml_section(alias_bomb, "Bomb"),
+        Err(Error::YamlParse(_))
+    ));
+}
+
+#[test]
+fn ibt_zero_buf_len_with_huge_record_count_rejected() {
+    let empty_base = SyntheticBuilder::new()
+        .session_info(b"---\nWeekendInfo:\n TrackName: empty\n\n".to_vec())
+        .build_ibt(&[], 1);
+
+    for huge_count in [5_000_000i32, i32::MAX] {
+        let mut bad = empty_base.clone();
+        write_i32_le(&mut bad, 36, 0);
+        write_i32_le(&mut bad, DISK_SUB_HEADER_OFFSET + 28, huge_count);
+        assert!(matches!(
+            Ibt::from_bytes(bad),
+            Err(Error::InvalidHeader { .. })
+        ));
+    }
+
+    let mut bad_var = SyntheticBuilder::new()
+        .add_var(VarSpec::new(VarType::Int, 1, "X", "", ""))
+        .session_info(b"---\nWeekendInfo:\n TrackName: empty\n\n".to_vec())
+        .build_ibt(&[], 1);
+    write_i32_le(&mut bad_var, 36, 0);
+    write_i32_le(&mut bad_var, DISK_SUB_HEADER_OFFSET + 28, 0);
+    assert!(matches!(
+        Ibt::from_bytes(bad_var),
+        Err(Error::InvalidVarHeader { .. })
+    ));
+}
+
+#[test]
+fn yaml11_implicit_scalars_and_duplicate_keys_match_pyyaml() {
+    let yaml = concat!(
+        "---\n",
+        "Scalars:\n",
+        " BoolOff: off\n",
+        " BoolNo: No\n",
+        " BoolOn: on\n",
+        " BoolYes: yes\n",
+        " OctalInt: 010\n",
+        " Sexagesimal: 1:30\n",
+        " UnderscoreInt: 1_000\n",
+        " NullCap: Null\n",
+        " SciStr: 1e5\n",
+        " PlusDotStr: +.5\n",
+        " HugeInt: 99999999999999999999\n",
+        " DupKey: first\n",
+        " DupKey: second\n",
+        "\n",
+    );
+
+    let section = parse_yaml_section(yaml.as_bytes(), "Scalars")
+        .expect("parse Scalars")
+        .expect("Scalars present");
+
+    assert_eq!(section.get("BoolOff"), Some(&YamlValue::Bool(false)));
+    assert_eq!(section.get("BoolNo"), Some(&YamlValue::Bool(false)));
+    assert_eq!(section.get("BoolOn"), Some(&YamlValue::Bool(true)));
+    assert_eq!(section.get("BoolYes"), Some(&YamlValue::Bool(true)));
+    assert_eq!(section.get("OctalInt"), Some(&YamlValue::Int(8)));
+    assert_eq!(section.get("Sexagesimal"), Some(&YamlValue::Int(90)));
+    assert_eq!(section.get("UnderscoreInt"), Some(&YamlValue::Int(1000)));
+    assert_eq!(section.get("NullCap"), Some(&YamlValue::Null));
+    assert_eq!(
+        section.get("SciStr"),
+        Some(&YamlValue::String("1e5".to_string()))
+    );
+    assert_eq!(
+        section.get("PlusDotStr"),
+        Some(&YamlValue::String("+.5".to_string()))
+    );
+    assert_eq!(
+        section.get("HugeInt"),
+        Some(&YamlValue::String("99999999999999999999".to_string()))
+    );
+    assert_eq!(
+        section.get("DupKey"),
+        Some(&YamlValue::String("second".to_string()))
+    );
+}
+
+#[test]
+fn parse_to_matches_python_repr_formatting() {
+    let builder = SyntheticBuilder::new()
+        .add_var(VarSpec::new(VarType::Char, 1, "CharVal", "char", ""))
+        .add_var(VarSpec::new(VarType::Bool, 2, "BoolArr", "bools", ""))
+        .add_var(VarSpec::new(VarType::Float, 1, "FloatPointOne", "f1", ""))
+        .add_var(VarSpec::new(VarType::Float, 1, "FloatFour", "f4", ""))
+        .session_info(b"---\nWeekendInfo:\n TrackName: repr\n\n".to_vec());
+
+    let mut row = Vec::new();
+    row.push(b'A');
+    row.extend_from_slice(&[1, 0]);
+    row.extend_from_slice(&0.1f32.to_le_bytes());
+    row.extend_from_slice(&4.0f32.to_le_bytes());
+
+    let snap = builder.build_snapshot(&[(1, 0, row)]);
+    let mut sdk = IrSdk::new();
+    assert!(sdk.startup_from_bytes(snap).expect("startup"));
+
+    let parse_guard = TempFileGuard::new("python_repr", "txt");
+    sdk.parse_to(parse_guard.path()).expect("parse_to");
+    let dumped = fs::read_to_string(parse_guard.path()).expect("read dumped file");
+
+    assert!(dumped.contains("b'A'"), "missing b'A' in:\n{dumped}");
+    assert!(
+        dumped.contains("[True, False]"),
+        "missing [True, False] in:\n{dumped}"
+    );
+    assert!(
+        dumped.contains("0.10000000149011612"),
+        "missing 0.10000000149011612 in:\n{dumped}"
+    );
+    assert!(dumped.contains("4.0"), "missing 4.0 in:\n{dumped}");
+}
+
+#[test]
+fn irsdk_disappearing_section_returns_none() {
+    let snap = SyntheticBuilder::new()
+        .session_info_update(3)
+        .add_var(VarSpec::new(VarType::Int, 1, "Tick", "", ""))
+        .session_info(b"---\nWeekendInfo:\n TrackName: present\n\n".to_vec())
+        .build_snapshot(&[(1, 0, 1i32.to_le_bytes().to_vec())]);
+
+    let mut sdk = IrSdk::new();
+    assert!(sdk.startup_from_bytes(snap).expect("startup"));
+    assert_eq!(
+        sdk.get_session_info("MissingSection")
+            .expect("get_session_info"),
+        None
+    );
+    assert_eq!(sdk.get_session_info_update_by_key("MissingSection"), None);
 }

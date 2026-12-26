@@ -2,11 +2,14 @@
 
 Pure Rust port of [kutu/pyirsdk](https://github.com/kutu/pyirsdk) (MIT, pinned reference commit `ff61356973467f4bc0b911813c689cdfaef43293`) for reading iRacing live telemetry (Windows shared memory) and offline `.ibt` telemetry files (cross-platform), verified differentially against Python with [erkamyaman/rust-anything](https://github.com/erkamyaman/rust-anything) (`v6.4.0`).
 
+Requires Rust `1.88+` (Edition 2024).
+
 ## Architecture & Safety
 
 - All portable modules (`broadcast`, `constants`, `error`, `header`, `ibt`, `irsdk`, `value`, `yaml_parser`) carry `#[forbid(unsafe_code)]`, zero panics on malformed or truncated input, and minimal dependencies (`yaml-rust2` without default features; `windows-sys` on Windows only).
 - Crate-level clippy lints deny `unwrap_used`, `panic`, and `todo`.
 - Live Windows shared-memory, event, and window-message FFI is isolated inside `#[cfg(windows)] mod win32` (`src/win32.rs`), using RAII handles (`Drop`), volatile reads (`std::ptr::read_volatile`) to avoid aliasing concurrently-written cross-process memory, and a `tick_count`/`tick_count_begin` torn-read retry loop. Every `unsafe` block carries a `// SAFETY:` justification.
+- On Windows, `IrSdk` is `!Send` and `!Sync` because it owns raw Win32 handles and memory-mapped views.
 
 ## Usage
 
@@ -87,31 +90,72 @@ fn main() -> Result<()> {
 
 ## Parity & Verification (`rust-anything v6.4.0`)
 
-Differential verification uses a reproducible harness in `harness/pyirsdk_oracle.py` and `harness/generate_cases.py` with synthetic binary `.ibt` and snapshot fixtures. Upstream `kutu/pyirsdk` is cloned locally into gitignored `upstream/pyirsdk` and never vendored.
+### Committed vs. locally generated verification files
 
-Verified results:
+- **Committed in this repository**: `harness/pyirsdk_oracle.py` (9-export Python oracle calling upstream `kutu/pyirsdk`, including `_broadcast_msg`, `is_session_info_utf8`, `parse_to`, `IBT`, `IRSDK`, and `_parse_yaml`) and `harness/generate_cases.py` (synthetic binary `.ibt`, multi-buffer snapshot, YAML 1.1 scalar, duplicate-key, `parse_to`, and corrupt-input case generator).
+- **Generated locally and gitignored** (never committed): `upstream/pyirsdk/` (read-only upstream checkout), `.venv/` (Python environment with PyYAML), `harness/cases.jsonl` (generated JSONL inputs), and `harness/pyirsdk_bridge/` (local `rust-anything` PyO3 bridge crate, recordings, and size-budget decision notes).
 
-- Rust tests: 4 unit tests + 9 integration tests (`tests/synthetic_ibt.rs`), 0 failures; `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` pass cleanly.
-- `rust-anything diff`: 2,975 / 2,975 recorded cases match (exact comparison, 8 exports, 97% line coverage of the Python oracle).
-- `rust-anything fuzz`: 2,341 / 2,341 fresh cases match (seed `75963694`).
-- `rust-anything gate`: passed across all checks (`fmt`, `clippy`, `cargo test`, `unsafe`, `lockfile`, `advisories`, `ported`, `size` at 10.4x under ADR-001 up to 12x, `literals`, `runtime`, `spawns`, `tests`, `panics`, `recording`, `coverage`, `api`, `behavior`, `canary` 56/56, and `held-out` 912/912 on seed `186856095` plus 975/975 on replayed seed `250254643`).
-- `rust-anything confidence`: 2,975/2,975 exact match, 0 accepted diffs, 0 failed, `review` status only due to 865 unchecked Python error message texts (error classes matched).
+### Reproducing verification locally
+
+1. Run the Rust quality and test suite:
+
+   ```sh
+   cargo fmt --check
+   cargo clippy --all-targets -- -D warnings
+   cargo test
+   cargo test --release
+   ```
+
+2. Clone the pinned upstream reference and generate the synthetic differential cases:
+
+   ```sh
+   git clone https://github.com/kutu/pyirsdk.git upstream/pyirsdk
+   git -C upstream/pyirsdk checkout ff61356973467f4bc0b911813c689cdfaef43293
+   python -m venv .venv
+   # Activate .venv and install PyYAML (e.g. pip install pyyaml)
+   python harness/generate_cases.py
+   ```
+
+3. Scaffold or refresh a local `rust-anything` bridge against `harness/pyirsdk_oracle.py` wired to the root `pyirsdk` crate, then run:
+
+   ```sh
+   rust-anything record --no-messages --inputs harness/cases.jsonl harness/pyirsdk_bridge
+   rust-anything build harness/pyirsdk_bridge
+   rust-anything diff harness/pyirsdk_bridge
+   rust-anything fuzz harness/pyirsdk_bridge
+   rust-anything gate harness/pyirsdk_bridge
+   rust-anything coverage harness/pyirsdk_bridge
+   rust-anything confidence harness/pyirsdk_bridge
+   ```
+
+### Verified results
+
+- **Rust suite**: 4 unit tests + 14 integration tests (`tests/synthetic_ibt.rs`) pass in both debug and `--release` builds (0 failures); `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, and `cargo test --doc` pass cleanly.
+- **`rust-anything diff`**: 3,220 / 3,220 recorded cases match (exact comparison across all 9 exports, 98% line coverage: 384 / 391 lines of `harness/pyirsdk_oracle.py`).
+- **`rust-anything fuzz`**: 2,414 / 2,414 fresh cases match (seed `625658761`).
+- **`rust-anything gate`**: passed across all checks (`fmt`, `clippy`, `cargo test`, `unsafe`, `lockfile`, `advisories`, `ported`, `size` at 8.9x with a local size-budget waiver for wrapping the 855-line upstream SDK in a 431-line oracle, `literals`, `runtime`, `spawns`, `tests`, `error cases`, `panics`, `build`, `recording`, `coverage`, `api`, `behavior`, `canary` 64 / 64 across 8 exports, and `held-out` 1,063 / 1,063 fresh/boundary/perturbed inputs on seed `249180493` plus 3,220 / 3,220 full replay consistency).
+- **`rust-anything coverage`**: 3,220 recorded cases across 9 exports (`pad_car_num_py`: 282, `pack_broadcast`: 450, `is_session_info_utf8_hex`: 294, `parse_header_hex`: 297, `parse_disk_sub_header_hex`: 279, `read_ibt_hex`: 446, `read_irsdk_snapshot_hex`: 439, `parse_yaml_section_hex`: 435, `parse_to_hex`: 298).
+- **`rust-anything confidence`**: 3,220 / 3,220 exact match, 0 accepted diffs, 0 failed; `review` status only due to 849 unchecked Python exception message texts (exception classes matched).
 
 ## Intentional Differences from `kutu/pyirsdk`
 
-- Returns typed `Result<T, Error>` on truncated, out-of-bounds, or corrupt `.ibt` / header / variable data instead of crashing with `struct.error` or `IndexError`, and validates all `VarHeader` entries eagerly on startup/open.
-- Fixes `IBT.get` bounds check (upstream Python wrote `0 > index >= session_record_count`, which never triggered for non-negative `session_record_count`).
-- Fixes `IncidentFlags::REP_MASK` (`0x00FF`) and `IncidentFlags::PEN_MASK` (`0xFF00`) as `u32` constants (upstream Python had trailing commas producing 1-tuples).
-- Fixes `IRSDK.get_session_info_update_by_key` returning `None` for missing YAML sections instead of raising `KeyError: 'update'`.
-- Uses literal byte subslice matching for YAML section lookup instead of unescaped `re.compile` (avoiding `re.PatternError` or regex injection when a key contains metacharacters).
-- Fixes `TrkLoc::ApproachingPits` spelling (upstream: `aproaching_pits`) and provides both `Flags::SERVICIBLE` and `Flags::SERVICEABLE`.
-- Closes Win32 event handles via `Drop` (upstream Python did not call `CloseHandle` on `OpenEventW`).
-- Uses YAML 1.2 parsing (`yaml-rust2`, keeping timestamps as strings like `CustomYamlSafeLoader`) after applying `pyirsdk`'s CP1252 `YAML_TRANSLATER`, non-printable stripping, and quote/comma escaping.
+- **Typed `Result` on corrupt inputs**: returns `Result<T, Error>` on truncated, out-of-bounds, or corrupt `.ibt` / header / variable data instead of crashing with `struct.error` or `IndexError`, validates `VarHeader` entries eagerly on startup/open, and rejects `buf_len == 0` when `session_record_count > 0` or pre-allocation sizes exceed the input buffer.
+- **`IBT.get` bounds fix**: rejects out-of-range sample indices cleanly (upstream Python wrote `0 > index >= session_record_count`, which never triggered for non-negative `session_record_count`).
+- **`IncidentFlags` mask fix**: `IncidentFlags::REP_MASK` (`0x00FF`) and `IncidentFlags::PEN_MASK` (`0xFF00`) are `u32` constants (upstream Python had trailing commas producing 1-tuples).
+- **`get_session_info_update_by_key` missing-key fix**: returns `None` for missing YAML sections instead of raising `KeyError: 'update'`.
+- **Literal YAML section lookup**: uses literal byte subslice matching for `\n{key}:\n` ... `\n\n` instead of unescaped `re.compile` (avoiding `re.PatternError` or regex injection when a key contains regex metacharacters).
+- **Enum / flag naming**: fixes `TrkLoc::ApproachingPits` spelling (upstream: `aproaching_pits`) and provides both `Flags::SERVICIBLE` and `Flags::SERVICEABLE`.
+- **RAII handle cleanup**: closes Win32 event handles via `CloseHandle` on `Drop` (upstream Python did not close the handle returned by `OpenEventW`).
+- **Bounded iterative YAML parsing**: parses YAML iteratively via `yaml-rust2`'s event parser with PyYAML 1.1 scalar resolution (`yes`/`no`/`on`/`off`, octal/hex integers, `.inf`/`.nan`, timestamps kept as strings, last-key-wins on duplicate keys) plus safety bounds: nesting depth limit of 64, node limit of 100,000, YAML alias rejection (preventing alias bombs), and integers outside signed `i64` range kept as strings.
+- **`parse_to` decoding and formatting**: formats telemetry values to match Python `repr` output (`b'A'`, `True`/`False`, `[...]`, whole floats with `.0`), while decoding undefined CP1252 or invalid UTF-8 session-info bytes lossily with `U+FFFD` instead of failing with `UnicodeDecodeError`.
+- **`parse_yaml_async` omitted**: session-info YAML parsing and caching are synchronous only.
+- **Rust helper methods added**: `Ibt::session_info_all`, `Ibt::session_info_raw`, and `IrSdk::parse_to_string` are provided for convenience without requiring temporary files.
+- **Thread-safety marker on Windows**: `IrSdk` is `!Send` and `!Sync` on Windows due to owned raw Win32 handles/views.
 
 ## What Remains Untested
 
-- Live iRacing simulator connection (`IrSdk::startup`, `Local\IRSDKMemMapFileName`, `Local\IRSDKDataValidEvent`, `http://127.0.0.1:32034/get_sim_status`, torn-read contention under live writes, and Win32 `IRSDK_BROADCASTMSG` delivery): **not tested** against a running iRacing instance (compiled and checked with `cargo check --all-targets` and `cargo clippy --all-targets -- -D warnings` on Windows; payload packing and car-number padding are unit- and differentially tested).
-- Non-Windows (`#[cfg(not(windows))]`) compilation: verified via `#[cfg(windows)]` module gating, **not tested** on a Linux/macOS host in this environment.
+- **Live iRacing simulator connection & broadcasts** (`IrSdk::startup`, `Local\IRSDKMemMapFileName`, `Local\IRSDKDataValidEvent`, `http://127.0.0.1:32034/get_sim_status`, torn-read contention under live writes, dynamic live `var_headers` layout refreshes, and Win32 `IRSDK_BROADCASTMSG` delivery): **not tested** against a running iRacing instance (compiled and checked with `cargo check --all-targets` and `cargo clippy --all-targets -- -D warnings` on Windows; payload packing and car-number padding are unit- and differentially tested).
+- **Non-Windows (`#[cfg(not(windows))]`) compilation**: isolated behind `#[cfg(windows)]` module gating, **not tested** on a Linux or macOS host.
 
 ## License
 

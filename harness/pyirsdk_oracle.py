@@ -49,15 +49,65 @@ def pad_car_num_py(car_num: str) -> int:
 def pack_broadcast(broadcast_type: int, var1: int, var2: int, var3: int) -> list[int]:
     if not (0 <= broadcast_type <= 13):
         raise ValueError(f"invalid broadcast_type: {broadcast_type}")
-    wparam = ((broadcast_type & 0xFFFF) | ((var1 & 0xFFFF) << 16)) & 0xFFFFFFFF
-    lparam = ((var2 & 0xFFFFFFFF) | ((var3 & 0xFFFF) << 16)) & 0xFFFFFFFF
+    captured: list[tuple[int, int]] = []
+
+    class _FakeUser32:
+        def RegisterWindowMessageW(self, _name):
+            return 0xC123
+
+        def SendNotifyMessageW(self, _hwnd, _msg_id, wparam, lparam):
+            captured.append((wparam & 0xFFFFFFFF, lparam & 0xFFFFFFFF))
+            return 1
+
+    orig_windll = getattr(irsdk.ctypes, "windll", None)
+    fake_windll = type("_FakeWinDLL", (), {"user32": _FakeUser32()})()
+    try:
+        irsdk.ctypes.windll = fake_windll
+        ir = irsdk.IRSDK()
+        # Mask to 16-bit for var1/var3 and 32-bit for var2 when invoking upstream _broadcast_msg
+        # so arbitrary-precision Python ints match Win32 WPARAM/LPARAM widths.
+        ir._broadcast_msg(broadcast_type, var1 & 0xFFFF, var2 & 0xFFFFFFFF, var3 & 0xFFFF)
+    finally:
+        if orig_windll is not None:
+            irsdk.ctypes.windll = orig_windll
+    wparam, lparam = captured[0]
     return [wparam, lparam]
 
 
 def is_session_info_utf8_hex(data_hex: str) -> bool:
     raw = bytes.fromhex(data_hex)
-    utf8_sign = b"---\nWeekendInfo:\n Encoding: UTF8"
-    return raw[: len(utf8_sign)] == utf8_sign
+    hdr_bytes = bytearray(112)
+    struct.pack_into(
+        "<iiiiiiiiiiiB",
+        hdr_bytes,
+        0,
+        2,
+        1,
+        60,
+        1,
+        len(raw),
+        112,
+        0,
+        112,
+        1,
+        0,
+        1,
+        0,
+    )
+    struct.pack_into("<iiii", hdr_bytes, 48, 1, 112 + len(raw), 1, 0)
+    full = bytes(hdr_bytes) + raw
+    tmp_path = None
+    ir = irsdk.IRSDK()
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as f:
+            f.write(full)
+            tmp_path = f.name
+        ir.startup(test_file=tmp_path)
+        return bool(ir.is_session_info_utf8)
+    finally:
+        ir.shutdown()
+        if tmp_path and os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
 
 def parse_header_hex(data_hex: str) -> str:
@@ -177,6 +227,7 @@ def read_ibt_hex(data_hex: str, keys: list[str], sample_index: int) -> str:
             or hdr.session_info_offset < 0
             or hdr.var_header_offset < 0
             or dsh.session_record_count < 0
+            or (dsh.session_record_count > 0 and hdr.buf_len == 0)
             or hdr.var_buf[0].buf_offset < 0
             or hdr.var_buf[0].buf_offset > len(raw)
             or hdr.var_buf[0].buf_offset + dsh.session_record_count * hdr.buf_len > len(raw)
@@ -192,7 +243,7 @@ def read_ibt_hex(data_hex: str, keys: list[str], sample_index: int) -> str:
             if vh.type < 0 or vh.type >= len(irsdk.VAR_TYPE_MAP) or vh.offset < 0 or vh.count < 0:
                 return _dump_json({"ok": False})
             elem_size = struct.calcsize(irsdk.VAR_TYPE_MAP[vh.type])
-            if hdr.buf_len > 0 and vh.offset + vh.count * elem_size > hdr.buf_len:
+            if vh.offset + vh.count * elem_size > hdr.buf_len:
                 return _dump_json({"ok": False})
             vhs.append(
                 {
@@ -374,3 +425,74 @@ def parse_yaml_section_hex(session_info_hex: str, key: str) -> str:
         ir.shutdown()
         if tmp_path and os.path.exists(tmp_path):
             os.unlink(tmp_path)
+
+
+def parse_to_hex(data_hex: str) -> str:
+    try:
+        raw = bytes.fromhex(data_hex)
+    except ValueError:
+        return _dump_json({"ok": False})
+
+    if len(raw) < 48:
+        return _dump_json({"ok": False})
+
+    tmp_in = None
+    tmp_out = None
+    ir = irsdk.IRSDK()
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".bin") as f:
+            f.write(raw)
+            tmp_in = f.name
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".txt") as f:
+            tmp_out = f.name
+
+        ok_start = ir.startup(test_file=tmp_in)
+        hdr = ir._header
+        if (
+            hdr.num_buf < 0
+            or hdr.num_buf > 4
+            or hdr.num_vars < 0
+            or hdr.buf_len < 0
+            or hdr.session_info_len < 0
+            or hdr.session_info_offset < 0
+            or hdr.var_header_offset < 0
+        ):
+            return _dump_json({"ok": False})
+        if ok_start:
+            if hdr.session_info_len > 0 and (
+                hdr.session_info_offset + hdr.session_info_len > len(raw)
+            ):
+                return _dump_json({"ok": False})
+            for vh in ir._var_headers:
+                if (
+                    vh.type < 0
+                    or vh.type >= len(irsdk.VAR_TYPE_MAP)
+                    or vh.offset < 0
+                    or vh.count < 0
+                ):
+                    return _dump_json({"ok": False})
+            try:
+                ir.parse_to(tmp_out)
+                text = Path(tmp_out).read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                # Intentional difference documented in README: Rust's parse_to decodes
+                # undefined CP1252 / invalid UTF-8 bytes lossily with U+FFFD instead of
+                # failing with UnicodeDecodeError.
+                raw_si = ir._shared_mem[
+                    hdr.session_info_offset : hdr.session_info_offset + hdr.session_info_len
+                ].rstrip(b"\x00")
+                encoding = "utf-8" if ir.is_session_info_utf8 else "cp1252"
+                text = raw_si.decode(encoding, errors="replace") + "\n".join(
+                    "{:32}{}".format(k, ir[k])
+                    for k in sorted(ir._var_headers_dict.keys(), key=str.lower)
+                )
+            return _dump_json({"ok": True, "text": text})
+        return _dump_json({"ok": True, "text": ""})
+    except (struct.error, ValueError, IndexError, OSError):
+        return _dump_json({"ok": False})
+    finally:
+        ir.shutdown()
+        if tmp_in and os.path.exists(tmp_in):
+            os.unlink(tmp_in)
+        if tmp_out and os.path.exists(tmp_out):
+            os.unlink(tmp_out)

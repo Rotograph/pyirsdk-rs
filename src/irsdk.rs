@@ -51,6 +51,7 @@ pub struct IrSdk {
     header: Option<Header>,
     var_headers: Vec<VarHeader>,
     var_index: HashMap<String, usize>,
+    var_headers_layout: Option<(i32, i32)>,
     frozen_buffer: Option<Vec<u8>>,
     session_info_cache: HashMap<String, SessionInfoCacheEntry>,
     is_session_info_utf8_cached: Option<bool>,
@@ -83,10 +84,16 @@ impl IrSdk {
             var_index.insert(vh.name.clone(), idx);
         }
 
+        let layout = if initialized {
+            Some((header.num_vars, header.var_header_offset))
+        } else {
+            None
+        };
         self.source = Some(MemorySource::Snapshot(data));
         self.header = Some(header);
         self.var_headers = var_headers;
         self.var_index = var_index;
+        self.var_headers_layout = layout;
         self.initialized = initialized;
         Ok(self.initialized)
     }
@@ -146,10 +153,16 @@ impl IrSdk {
             var_index.insert(vh.name.clone(), idx);
         }
 
+        let layout = if initialized && !var_headers.is_empty() {
+            Some((header.num_vars, header.var_header_offset))
+        } else {
+            None
+        };
         self.source = Some(MemorySource::Live { view, event });
         self.header = Some(header);
         self.var_headers = var_headers;
         self.var_index = var_index;
+        self.var_headers_layout = layout;
         self.initialized = initialized;
         Ok(self.initialized)
     }
@@ -162,6 +175,7 @@ impl IrSdk {
         self.header = None;
         self.var_headers.clear();
         self.var_index.clear();
+        self.var_headers_layout = None;
         self.frozen_buffer = None;
         self.session_info_cache.clear();
         self.is_session_info_utf8_cached = None;
@@ -208,13 +222,13 @@ impl IrSdk {
         }
         const SESSION_NUM_VAR: &str = "SessionNum"; // recorded-literal: iRacing SDK telemetry key from upstream irsdk.py
         if self.workaround_connected_state == 1 {
-            let session_num_missing = self.get_var(SESSION_NUM_VAR).ok().flatten().is_none();
+            let session_num_missing = matches!(self.get_var(SESSION_NUM_VAR), Ok(None));
             if session_num_missing || is_snapshot {
                 self.workaround_connected_state = 2;
             }
         }
         if self.workaround_connected_state == 2
-            && self.get_var(SESSION_NUM_VAR).ok().flatten().is_some()
+            && matches!(self.get_var(SESSION_NUM_VAR), Ok(Some(_)))
         {
             self.workaround_connected_state = 3;
         }
@@ -275,6 +289,7 @@ impl IrSdk {
     /// Reads a telemetry variable by name from the frozen buffer (if frozen) or the unfrozen
     /// 2nd-most-recent buffer (matching `pyirsdk`).
     pub fn get_var(&mut self, key: &str) -> Result<Option<VarValue>> {
+        self.refresh_live_header()?;
         let Some(&idx) = self.var_index.get(key) else {
             return Ok(None);
         };
@@ -286,7 +301,6 @@ impl IrSdk {
             return decode_var(frozen, 0, &vh).map(Some);
         }
 
-        self.refresh_live_header()?;
         let header = self.header.as_ref().ok_or(Error::NotInitialized)?;
         let Some(buf_idx) = header.unfrozen_var_buf_index() else {
             return Ok(None);
@@ -351,10 +365,12 @@ impl IrSdk {
 
         let entry = self.session_info_cache.entry(key.to_string()).or_default();
         let Some(section_bytes) = section_opt else {
-            return Ok(entry.data_last.clone());
+            // Upstream IRSDK._parse_yaml returns data_last without assigning session_data['data'],
+            // so _get_session_info returns None when a section disappears.
+            return Ok(None);
         };
         if section_bytes.is_empty() {
-            return Ok(entry.data_last.clone());
+            return Ok(None);
         }
 
         if entry.data_binary.as_deref() == Some(section_bytes)
@@ -388,11 +404,11 @@ impl IrSdk {
         self.session_info_cache.get(key).and_then(|e| e.update)
     }
 
-    /// Writes the raw decoded session info followed by sorted `name` + value telemetry lines to `to_file`,
-    /// matching `IRSDK.parse_to`.
-    pub fn parse_to(&mut self, to_file: impl AsRef<Path>) -> Result<()> {
+    /// Formats the raw decoded session info followed by sorted `name` + value telemetry lines,
+    /// matching `IRSDK.parse_to` without writing to disk.
+    pub fn parse_to_string(&mut self) -> Result<String> {
         if !self.initialized {
-            return Ok(());
+            return Ok(String::new());
         }
         let session_bytes = self.read_session_info_bytes()?;
         let is_utf8 = self.is_session_info_utf8()?;
@@ -408,6 +424,16 @@ impl IrSdk {
             }
         }
         output.push_str(&lines.join("\n"));
+        Ok(output)
+    }
+
+    /// Writes the raw decoded session info followed by sorted `name` + value telemetry lines to `to_file`,
+    /// matching `IRSDK.parse_to`.
+    pub fn parse_to(&mut self, to_file: impl AsRef<Path>) -> Result<()> {
+        if !self.initialized {
+            return Ok(());
+        }
+        let output = self.parse_to_string()?;
         fs::write(to_file, output)?;
         Ok(())
     }
@@ -415,7 +441,19 @@ impl IrSdk {
     fn refresh_live_header(&mut self) -> Result<()> {
         #[cfg(windows)]
         if let Some(MemorySource::Live { view, .. }) = self.source.as_ref() {
-            self.header = Some(view.read_header()?);
+            let fresh = view.read_header()?;
+            let new_layout = (fresh.num_vars, fresh.var_header_offset);
+            if fresh.is_initialized() && self.var_headers_layout != Some(new_layout) {
+                let headers = view.read_var_headers(&fresh)?;
+                let mut index = HashMap::with_capacity(headers.len());
+                for (i, vh) in headers.iter().enumerate() {
+                    index.insert(vh.name.clone(), i);
+                }
+                self.var_headers = headers;
+                self.var_index = index;
+                self.var_headers_layout = Some(new_layout);
+            }
+            self.header = Some(fresh);
         }
         Ok(())
     }
@@ -558,25 +596,59 @@ fn slice_var_buffer(data: &[u8], buf_offset: i32, buf_len: i32) -> Result<&[u8]>
     })
 }
 
+fn format_py_byte(b: u8) -> String {
+    match b {
+        b'\\' => r"b'\\'".to_string(),
+        b'\'' => r#"b"'""#.to_string(),
+        b'\t' => r"b'\t'".to_string(),
+        b'\n' => r"b'\n'".to_string(),
+        b'\r' => r"b'\r'".to_string(),
+        0x20..=0x7E => format!("b'{}'", char::from(b)),
+        other => format!("b'\\x{other:02x}'"),
+    }
+}
+
+fn format_py_bool(b: bool) -> &'static str {
+    if b { "True" } else { "False" }
+}
+
+fn format_py_float(v: f64) -> String {
+    if v.is_nan() {
+        return "nan".to_string();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_negative() {
+            "-inf".to_string()
+        } else {
+            "inf".to_string()
+        };
+    }
+    let s = format!("{v}");
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+        format!("{s}.0")
+    } else {
+        s
+    }
+}
+
+fn format_py_list(items: impl IntoIterator<Item = String>) -> String {
+    let joined: Vec<String> = items.into_iter().collect();
+    format!("[{}]", joined.join(", "))
+}
+
 fn format_var_value_for_dump(val: &VarValue) -> String {
     match val {
-        VarValue::Char(b) => format!("{b}"),
-        VarValue::Bool(b) => {
-            if *b {
-                "True".to_string()
-            } else {
-                "False".to_string()
-            }
-        }
+        VarValue::Char(b) => format_py_byte(*b),
+        VarValue::Bool(b) => format_py_bool(*b).to_string(),
         VarValue::Int(v) => v.to_string(),
         VarValue::BitField(v) => v.to_string(),
-        VarValue::Float(v) => v.to_string(),
-        VarValue::Double(v) => v.to_string(),
-        VarValue::CharArray(v) => format!("{v:?}"),
-        VarValue::BoolArray(v) => format!("{v:?}"),
-        VarValue::IntArray(v) => format!("{v:?}"),
-        VarValue::BitFieldArray(v) => format!("{v:?}"),
-        VarValue::FloatArray(v) => format!("{v:?}"),
-        VarValue::DoubleArray(v) => format!("{v:?}"),
+        VarValue::Float(v) => format_py_float(f64::from(*v)),
+        VarValue::Double(v) => format_py_float(*v),
+        VarValue::CharArray(v) => format_py_list(v.iter().map(|&b| format_py_byte(b))),
+        VarValue::BoolArray(v) => format_py_list(v.iter().map(|&b| format_py_bool(b).to_string())),
+        VarValue::IntArray(v) => format_py_list(v.iter().map(ToString::to_string)),
+        VarValue::BitFieldArray(v) => format_py_list(v.iter().map(ToString::to_string)),
+        VarValue::FloatArray(v) => format_py_list(v.iter().map(|&f| format_py_float(f64::from(f)))),
+        VarValue::DoubleArray(v) => format_py_list(v.iter().map(|&d| format_py_float(d))),
     }
 }

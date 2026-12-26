@@ -83,6 +83,12 @@ impl Ibt {
             });
         }
 
+        if record_count > 0 && buf_len == 0 {
+            return Err(Error::InvalidHeader {
+                detail: format!("zero buf_len with non-zero session_record_count ({record_count})"),
+            });
+        }
+
         let total_sample_bytes = record_count.checked_mul(buf_len).ok_or_else(|| {
             Error::InvalidHeader {
                 detail: format!(
@@ -136,7 +142,7 @@ impl Ibt {
                     name: vh.name.clone(),
                     detail: "offset + size overflow".to_string(),
                 })?;
-            if buf_len > 0 && vh_end > buf_len {
+            if vh_end > buf_len {
                 return Err(Error::InvalidVarHeader {
                     name: vh.name.clone(),
                     detail: format!(

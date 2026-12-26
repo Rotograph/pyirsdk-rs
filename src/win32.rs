@@ -10,7 +10,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::ptr;
 use std::sync::atomic::{Ordering, fence};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Memory::{
@@ -39,15 +39,19 @@ fn to_wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Checks `http://127.0.0.1:32034/get_sim_status?object=simStatus` for `running:1`,
-/// matching `IRSDK._check_sim_status` without external HTTP dependencies.
+/// Checks `http://127.0.0.1:32034/get_sim_status?object=simStatus` for an HTTP 2xx response
+/// containing `running:1`, matching `IRSDK._check_sim_status` with a bounded total deadline.
 pub(crate) fn check_sim_status() -> bool {
+    let deadline = Instant::now() + SIM_STATUS_TIMEOUT;
     let addr = SocketAddr::from(SIM_STATUS_ADDR);
     let Ok(mut stream) = TcpStream::connect_timeout(&addr, SIM_STATUS_TIMEOUT) else {
         return false;
     };
-    let _ = stream.set_read_timeout(Some(SIM_STATUS_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(SIM_STATUS_TIMEOUT));
+
+    let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+        return false;
+    };
+    let _ = stream.set_write_timeout(Some(remaining));
 
     let req = b"GET /get_sim_status?object=simStatus HTTP/1.1\r\nHost: 127.0.0.1:32034\r\nConnection: close\r\n\r\n";
     if stream.write_all(req).is_err() {
@@ -57,6 +61,13 @@ pub(crate) fn check_sim_status() -> bool {
     let mut response = Vec::with_capacity(512);
     let mut chunk = [0u8; 256];
     while response.len() < 4096 {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
         match stream.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
@@ -68,7 +79,21 @@ pub(crate) fn check_sim_status() -> bool {
         }
     }
 
-    String::from_utf8_lossy(&response).contains("running:1")
+    let text = String::from_utf8_lossy(&response);
+    let Some((head, body)) = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+    else {
+        return false;
+    };
+    let status_ok = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| (200..300).contains(&code));
+
+    status_ok && body.contains("running:1")
 }
 
 /// RAII wrapper around a Win32 event handle (`Local\IRSDKDataValidEvent`).
@@ -225,6 +250,20 @@ impl SharedMemoryView {
                 len: usize::MAX,
                 available: self.len,
             })?;
+        let end = base.checked_add(total).ok_or(Error::OutOfBounds {
+            context: "live VarHeader array",
+            offset: base,
+            len: total,
+            available: self.len,
+        })?;
+        if end > self.len {
+            return Err(Error::OutOfBounds {
+                context: "live VarHeader array",
+                offset: base,
+                len: total,
+                available: self.len,
+            });
+        }
         let mut raw = vec![0u8; total];
         self.read_volatile_into(base, &mut raw)?;
 
@@ -246,6 +285,20 @@ impl SharedMemoryView {
         let len = usize::try_from(header.session_info_len).map_err(|_| Error::InvalidHeader {
             detail: format!("negative session_info_len: {}", header.session_info_len),
         })?;
+        let end = start.checked_add(len).ok_or(Error::OutOfBounds {
+            context: "live session_info",
+            offset: start,
+            len,
+            available: self.len,
+        })?;
+        if end > self.len {
+            return Err(Error::OutOfBounds {
+                context: "live session_info",
+                offset: start,
+                len,
+                available: self.len,
+            });
+        }
         let mut raw = vec![0u8; len];
         self.read_volatile_into(start, &mut raw)?;
         Ok(raw)
@@ -260,6 +313,14 @@ impl SharedMemoryView {
         let buf_len = usize::try_from(header.buf_len).map_err(|_| Error::InvalidHeader {
             detail: format!("negative header.buf_len: {}", header.buf_len),
         })?;
+        if buf_len > self.len {
+            return Err(Error::OutOfBounds {
+                context: "live var_buf",
+                offset: 0,
+                len: buf_len,
+                available: self.len,
+            });
+        }
         let desc_offset = HEADER_BASE_SIZE + buf_index * VAR_BUFFER_SIZE;
         let mut desc_raw = [0u8; VAR_BUFFER_SIZE];
         let mut payload = vec![0u8; buf_len];
@@ -340,7 +401,7 @@ impl BroadcastChannel {
     pub(crate) fn send(&mut self, payload: BroadcastPayload) -> Result<bool> {
         let msg_id = self.msg_id()?;
         let wparam = payload.wparam as usize;
-        let lparam = payload.lparam as isize;
+        let lparam = payload.lparam as i32 as isize;
         // SAFETY: `HWND_BROADCAST` and a registered window message ID are valid inputs to
         // `SendNotifyMessageW`; `wparam` and `lparam` are plain integer payloads (not pointers).
         let ok = unsafe { SendNotifyMessageW(HWND_BROADCAST, msg_id, wparam, lparam) };

@@ -230,6 +230,26 @@ def generate_cases(out_path: Path) -> int:
         "...\n"
     ).encode("utf-8")
 
+    yaml11_scalars = (
+        b"---\n"
+        b"ScalarTests:\n"
+        b" BoolOff: off\n"
+        b" BoolNo: No\n"
+        b" BoolOn: on\n"
+        b" BoolYes: yes\n"
+        b" OctalInt: 010\n"
+        b" Sexagesimal: 1:30\n"
+        b" UnderscoreInt: 1_000\n"
+        b" NullCap: Null\n"
+        b" SciStr: 1e5\n"
+        b" PlusDotStr: +.5\n"
+        b" NormalFloat: 1.5e+2\n"
+        b" DupKey: first\n"
+        b" DupKey: second\n"
+        b"\n"
+        b"...\n"
+    )
+
     for raw_yaml in [cp1252_yaml, utf8_yaml, b"", b"---\nWeekendInfo:\n Encoding: UTF8\n\n"]:
         cases.append({"fn": "is_session_info_utf8_hex", "args": [raw_yaml.hex()]})
 
@@ -237,6 +257,7 @@ def generate_cases(out_path: Path) -> int:
         cases.append({"fn": "parse_yaml_section_hex", "args": [cp1252_yaml.hex(), key]})
     for key in ["WeekendInfo", "DriverInfo", "SplitTimeInfo", "MissingSection"]:
         cases.append({"fn": "parse_yaml_section_hex", "args": [utf8_yaml.hex(), key]})
+    cases.append({"fn": "parse_yaml_section_hex", "args": [yaml11_scalars.hex(), "ScalarTests"]})
     cases.append({"fn": "parse_yaml_section_hex", "args": ["not-valid-hex", "WeekendInfo"]})
 
     # 4. Full scalar + array IBT covering all 6 var types
@@ -332,6 +353,15 @@ def generate_cases(out_path: Path) -> int:
             "args": [snap_disconnected.hex(), False, ["SessionNum", "Speed"], ["WeekendInfo"]],
         }
     )
+    snap_cp1252_clean = build_multi_buf_snapshot(
+        all_vars,
+        [(10, 10, row0)],
+        b"---\nWeekendInfo:\n TrackDisplayName: Circuit de Spa \x80 \xe9 \xfc\n\n...\n",
+        status=1,
+        session_info_update=2,
+    )
+    cases.append({"fn": "parse_to_hex", "args": [snap_3buf.hex()]})
+    cases.append({"fn": "parse_to_hex", "args": [snap_cp1252_clean.hex()]})
 
     # 6. Corrupt / truncated inputs (zero panics, graceful error parity)
     trunc_hdr = ibt_full[:32]
@@ -344,13 +374,26 @@ def generate_cases(out_path: Path) -> int:
     struct.pack_into("<i", bad_buf_off, 52, len(ibt_full) + 100)
     bad_var_type = bytearray(ibt_full)
     struct.pack_into("<i", bad_var_type, 144, 42)
+    zero_buf_len_many_records = bytearray(ibt_full)
+    struct.pack_into("<i", zero_buf_len_many_records, 36, 0)
+    struct.pack_into("<i", zero_buf_len_many_records, 112 + 28, 5_000_000)
     trunc_samples = ibt_full[:-8]
 
-    for bad in [trunc_hdr, trunc_dsh, bytes(bad_num_buf), bytes(bad_var_off), bytes(bad_buf_off), bytes(bad_var_type), trunc_samples]:
+    for bad in [
+        trunc_hdr,
+        trunc_dsh,
+        bytes(bad_num_buf),
+        bytes(bad_var_off),
+        bytes(bad_buf_off),
+        bytes(bad_var_type),
+        bytes(zero_buf_len_many_records),
+        trunc_samples,
+    ]:
         cases.append({"fn": "parse_header_hex", "args": [bad.hex()]})
         cases.append({"fn": "parse_disk_sub_header_hex", "args": [bad.hex()]})
         cases.append({"fn": "read_ibt_hex", "args": [bad.hex(), ["Speed"], 0]})
         cases.append({"fn": "read_irsdk_snapshot_hex", "args": [bad.hex(), False, ["Speed"], ["WeekendInfo"]]})
+        cases.append({"fn": "parse_to_hex", "args": [bad.hex()]})
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with out_path.open("w", encoding="utf-8") as f:
